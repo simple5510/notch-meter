@@ -80,6 +80,10 @@ cat > "${contents_dir}/Info.plist" <<PLIST
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>NotchMeter reads connected Bluetooth accessory battery levels for the notch HUD.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>NotchMeter reads connected Bluetooth accessory battery levels for the notch HUD.</string>
 </dict>
 </plist>
 PLIST

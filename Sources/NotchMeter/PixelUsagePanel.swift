@@ -584,6 +584,51 @@ private enum NotchTheme: CaseIterable {
     }
 }
 
+private extension NotchTheme {
+    func expandedDeckHeight(
+        for tab: NotchOverlayTab,
+        claudeDetailMetricCount: Int,
+        hasClaudeExtraUsage: Bool,
+        accessoryDeviceCount: Int
+    ) -> CGFloat {
+        let detailHeight: CGFloat
+        switch tab {
+        case .codex, .claude:
+            detailHeight = detailCardsHeight(
+                for: tab.provider ?? .codex,
+                claudeDetailMetricCount: claudeDetailMetricCount,
+                hasClaudeExtraUsage: hasClaudeExtraUsage
+            )
+        case .bluetooth:
+            detailHeight = accessoryCardsHeight(deviceCount: accessoryDeviceCount)
+        }
+
+        return topPadding
+            + (tab.showsUsageProgress ? progressBlockHeight : 0)
+            + (detailHeight > 0 ? (tab.showsUsageProgress ? contentSpacing : 0) + detailHeight : 0)
+            + footerTopSpacing
+            + footerHeight
+            + bottomPadding
+    }
+
+    private func accessoryCardsHeight(deviceCount: Int) -> CGFloat {
+        let rows = CGFloat(max(1, min(deviceCount, 4)))
+        let rowHeight = progressHeight + 17
+        return rows * rowHeight + max(0, rows - 1) * 7
+    }
+
+    func batteryTint(for state: AccessoryBatteryState) -> Color {
+        switch state {
+        case .good:
+            return hudGood
+        case .warning:
+            return hudWarning
+        case .low:
+            return hudDanger
+        }
+    }
+}
+
 @MainActor
 final class UsageViewModel: ObservableObject {
     @Published var snapshot: CodexUsageSnapshot = .empty
@@ -854,7 +899,60 @@ private struct CompactNotchMetrics {
 
 private enum CompactNotchStyle {
     static let providerLogoSize: CGFloat = 15
+    static let accessoryIconSize: CGFloat = 12
     static let providerLogoSpacing: CGFloat = 4
+}
+
+private enum NotchOverlayTab: CaseIterable, Equatable {
+    case codex
+    case bluetooth
+    case claude
+
+    var provider: AgentUsageProvider? {
+        switch self {
+        case .codex:
+            return .codex
+        case .claude:
+            return .claude
+        case .bluetooth:
+            return nil
+        }
+    }
+
+    var compactName: String {
+        switch self {
+        case .codex:
+            return AgentUsageProvider.codex.compactName
+        case .claude:
+            return AgentUsageProvider.claude.compactName
+        case .bluetooth:
+            return "BAT"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .codex:
+            return AgentUsageProvider.codex.displayName
+        case .claude:
+            return AgentUsageProvider.claude.displayName
+        case .bluetooth:
+            return "Bluetooth accessories"
+        }
+    }
+
+    var showsUsageProgress: Bool {
+        provider != nil
+    }
+
+    init(provider: AgentUsageProvider) {
+        switch provider {
+        case .codex:
+            self = .codex
+        case .claude:
+            self = .claude
+        }
+    }
 }
 
 struct OAuthCodeRequest: Identifiable, Equatable {
@@ -901,6 +999,7 @@ final class OAuthCodeBroker: ObservableObject {
 
 struct NotchOverlayView: View {
     @ObservedObject var viewModel: UsageViewModel
+    @ObservedObject var accessoryBatteryViewModel: AccessoryBatteryViewModel
     @ObservedObject var oauthCodeBroker: OAuthCodeBroker
     let metrics: NotchOverlayMetrics
     let onRefresh: () -> Void
@@ -918,6 +1017,7 @@ struct NotchOverlayView: View {
     @State private var oauthCodeDraft = ""
     @State private var hoveringSync = false
     @State private var resetHoverHelp: String?
+    @State private var selectedTab: NotchOverlayTab = .codex
 
     private var expansionAnimation: Animation {
         .easeInOut(duration: expanded ? 0.24 : 0.18)
@@ -952,11 +1052,16 @@ struct NotchOverlayView: View {
             value: remainingText(for: viewModel.snapshot.rateLimits?.primary),
             includesProvider: true
         )
-        let right = compactEarWidth(
-            label: "WK",
-            value: remainingText(for: viewModel.snapshot.rateLimits?.secondary),
-            includesProvider: false
-        )
+        let right: CGFloat
+        if let device = accessoryBatteryViewModel.primaryDevice {
+            right = compactBatteryEarWidth(for: device)
+        } else {
+            right = compactEarWidth(
+                label: "WK",
+                value: remainingText(for: viewModel.snapshot.rateLimits?.secondary),
+                includesProvider: false
+            )
+        }
         return CompactNotchMetrics(
             leftEarWidth: left,
             rightEarWidth: right,
@@ -977,6 +1082,17 @@ struct NotchOverlayView: View {
         return min(max(metrics.earWidth, desired), 126)
     }
 
+    private func compactBatteryEarWidth(for device: AccessoryBatteryDevice) -> CGFloat {
+        let text = "\(AccessoryBatteryClassifier.compactName(for: device)) \(device.percent)%"
+        let font = NSFont.systemFont(
+            ofSize: compactEstimateFontSize,
+            weight: nsFontWeight(for: theme.labelWeight)
+        )
+        let textWidth = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        let desired = textWidth + CompactNotchStyle.accessoryIconSize + CompactNotchStyle.providerLogoSpacing + 18
+        return min(max(metrics.earWidth, desired), 132)
+    }
+
     private var compactEstimateFontSize: CGFloat {
         switch theme {
         case .longTable:
@@ -990,9 +1106,10 @@ struct NotchOverlayView: View {
 
     private var detailDeckHeight: CGFloat {
         theme.expandedDeckHeight(
-            for: viewModel.selectedProvider,
+            for: selectedTab,
             claudeDetailMetricCount: claudeDetailMetricCount,
-            hasClaudeExtraUsage: viewModel.snapshot.claudeDetails?.extraUsage != nil
+            hasClaudeExtraUsage: viewModel.snapshot.claudeDetails?.extraUsage != nil,
+            accessoryDeviceCount: accessoryBatteryViewModel.devices.count
         )
     }
 
@@ -1082,6 +1199,7 @@ struct NotchOverlayView: View {
         .contentShape(TopAnchoredNotchMask(height: visibleHeight))
         .animation(expansionAnimation, value: theme)
         .animation(expansionAnimation, value: viewModel.selectedProvider)
+        .animation(expansionAnimation, value: selectedTab)
         .background(Color.clear)
         .onHover { inside in
             guard !inside else {
@@ -1098,6 +1216,7 @@ struct NotchOverlayView: View {
             }
         }
         .onAppear {
+            selectedTab = NotchOverlayTab(provider: viewModel.selectedProvider)
             withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: false)) {
                 scanlineOffset = 420
             }
@@ -1184,6 +1303,12 @@ struct NotchOverlayView: View {
                     Group {
                         if expanded {
                             NotchActionLabel(title: theme.buttonTitle, tint: theme.actionAccent)
+                        } else if let device = accessoryBatteryViewModel.primaryDevice {
+                            CompactBatteryLabel(
+                                device: device,
+                                tint: theme.batteryTint(for: device.state),
+                                theme: theme
+                            )
                         } else {
                             CompactRemainingLabel(
                                 label: "WK",
@@ -1260,44 +1385,35 @@ struct NotchOverlayView: View {
 
             VStack(alignment: .leading, spacing: theme.contentSpacing) {
                 VStack(alignment: .leading, spacing: theme.contentSpacing) {
-                    DualLimitProgress(
-                        primary: viewModel.snapshot.rateLimits?.primary,
-                        secondary: viewModel.snapshot.rateLimits?.secondary,
-                        primaryReset: relative(viewModel.snapshot.rateLimits?.primary?.resetsAt),
-                        secondaryReset: relative(viewModel.snapshot.rateLimits?.secondary?.resetsAt),
-                        primaryResetHelp: monthDayResetHelp(viewModel.snapshot.rateLimits?.primary?.resetsAt),
-                        secondaryResetHelp: monthDayResetHelp(viewModel.snapshot.rateLimits?.secondary?.resetsAt),
-                        pulse: viewModel.refreshPulse,
-                        theme: theme,
-                        onResetHover: { text in
-                            withAnimation(.easeInOut(duration: 0.12)) {
-                                resetHoverHelp = text
+                    if selectedTab.showsUsageProgress {
+                        DualLimitProgress(
+                            primary: viewModel.snapshot.rateLimits?.primary,
+                            secondary: viewModel.snapshot.rateLimits?.secondary,
+                            primaryReset: relative(viewModel.snapshot.rateLimits?.primary?.resetsAt),
+                            secondaryReset: relative(viewModel.snapshot.rateLimits?.secondary?.resetsAt),
+                            primaryResetHelp: monthDayResetHelp(viewModel.snapshot.rateLimits?.primary?.resetsAt),
+                            secondaryResetHelp: monthDayResetHelp(viewModel.snapshot.rateLimits?.secondary?.resetsAt),
+                            pulse: viewModel.refreshPulse,
+                            theme: theme,
+                            onResetHover: { text in
+                                withAnimation(.easeInOut(duration: 0.12)) {
+                                    resetHoverHelp = text
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
 
-                    providerDetailCards
+                    activeDetailCards
                 }
 
                 HStack(alignment: .center) {
-                    ProviderSwitcherFooter(
-                        selectedProvider: viewModel.selectedProvider,
+                    NotchTabSwitcherFooter(
+                        selectedTab: selectedTab,
                         theme: theme,
-                        onSelectProvider: onSelectProvider
+                        onSelectTab: selectTab
                     )
                     Spacer()
-                    ProviderAuthFooterControl(
-                        provider: viewModel.selectedProvider,
-                        status: viewModel.authStatuses[viewModel.selectedProvider] ?? .signedOut,
-                        isSigningIn: viewModel.signingInProvider == viewModel.selectedProvider,
-                        theme: theme,
-                        onSignIn: {
-                            onSignIn(viewModel.selectedProvider)
-                        },
-                        onSignOut: {
-                            showSignOutModal(provider: viewModel.selectedProvider)
-                        }
-                    )
+                    footerStatusControl
                 }
                 .zIndex(2)
             }
@@ -1319,8 +1435,8 @@ struct NotchOverlayView: View {
     }
 
     @ViewBuilder
-    private var providerDetailCards: some View {
-        switch viewModel.selectedProvider {
+    private var activeDetailCards: some View {
+        switch selectedTab {
         case .codex:
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: theme.gridSpacing), count: 2), spacing: theme.gridSpacing) {
                 PixelMetricCard(label: "TOTAL", value: compact(viewModel.snapshot.totalUsage.totalTokens), tint: theme.cardAccentA, theme: theme)
@@ -1328,11 +1444,48 @@ struct NotchOverlayView: View {
                 PixelMetricCard(label: "THINK", value: compact(viewModel.snapshot.totalUsage.reasoningOutputTokens), tint: theme.cardAccentC, theme: theme)
                 PixelMetricCard(label: "CACHED", value: compact(viewModel.snapshot.totalUsage.cachedInputTokens), tint: theme.cardAccentD, theme: theme)
             }
+        case .bluetooth:
+            AccessoryBatteryProgressList(
+                devices: accessoryBatteryViewModel.devices,
+                theme: theme
+            )
         case .claude:
             ClaudeDetailCards(
                 details: viewModel.snapshot.claudeDetails,
                 theme: theme
             )
+        }
+    }
+
+    @ViewBuilder
+    private var footerStatusControl: some View {
+        if let provider = selectedTab.provider {
+            ProviderAuthFooterControl(
+                provider: provider,
+                status: viewModel.authStatuses[provider] ?? .signedOut,
+                isSigningIn: viewModel.signingInProvider == provider,
+                theme: theme,
+                onSignIn: {
+                    onSignIn(provider)
+                },
+                onSignOut: {
+                    showSignOutModal(provider: provider)
+                }
+            )
+        } else {
+            AccessoryBatteryFooterStatus(
+                deviceCount: accessoryBatteryViewModel.devices.count,
+                theme: theme
+            )
+        }
+    }
+
+    private func selectTab(_ tab: NotchOverlayTab) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            selectedTab = tab
+        }
+        if let provider = tab.provider, provider != viewModel.selectedProvider {
+            onSelectProvider(provider)
         }
     }
 
@@ -1586,6 +1739,54 @@ private struct CompactRemainingLabel: View {
     }
 }
 
+private struct CompactBatteryLabel: View {
+    let device: AccessoryBatteryDevice
+    let tint: Color
+    let theme: NotchTheme
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            compactRow(showName: true)
+            compactRow(showName: false)
+        }
+        .font(.system(size: compactFontSize, weight: theme.labelWeight, design: theme.fontDesign))
+        .lineLimit(1)
+        .minimumScaleFactor(0.64)
+        .padding(.horizontal, 4)
+        .help("\(device.name) \(device.percent)%")
+    }
+
+    private func compactRow(showName: Bool) -> some View {
+        HStack(spacing: CompactNotchStyle.providerLogoSpacing) {
+            Image(systemName: AccessoryBatteryClassifier.symbolName(for: device))
+                .font(.system(size: CompactNotchStyle.accessoryIconSize, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: CompactNotchStyle.providerLogoSize, height: CompactNotchStyle.providerLogoSize)
+
+            if showName {
+                Text(AccessoryBatteryClassifier.compactName(for: device))
+                    .foregroundStyle(theme.hudMuted)
+            }
+
+            Text("\(device.percent)%")
+                .foregroundStyle(tint)
+                .contentTransition(.numericText())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var compactFontSize: CGFloat {
+        switch theme {
+        case .longTable:
+            return 12
+        case .cobalt:
+            return 11
+        default:
+            return 12
+        }
+    }
+}
+
 private func nsFontWeight(for weight: Font.Weight) -> NSFont.Weight {
     switch weight {
     case .black:
@@ -1623,28 +1824,109 @@ private struct NotchActionLabel: View {
     }
 }
 
-private struct ProviderSwitcherFooter: View {
-    let selectedProvider: AgentUsageProvider
+private struct AccessoryBatteryProgressList: View {
+    let devices: [AccessoryBatteryDevice]
     let theme: NotchTheme
-    let onSelectProvider: (AgentUsageProvider) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if devices.isEmpty {
+                batteryRow(
+                    title: "ACCESSORIES",
+                    subtitle: "WAIT",
+                    percent: 0,
+                    accent: theme.hudMuted
+                )
+            } else {
+                ForEach(visibleDevices) { device in
+                    batteryRow(
+                        title: AccessoryBatteryClassifier.cardLabel(for: device),
+                        subtitle: AccessoryBatteryClassifier.compactName(for: device),
+                        percent: device.percent,
+                        accent: theme.batteryTint(for: device.state)
+                    )
+                }
+            }
+        }
+    }
+
+    private var visibleDevices: [AccessoryBatteryDevice] {
+        Array(devices.prefix(4))
+    }
+
+    private func batteryRow(title: String, subtitle: String, percent: Int, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .foregroundStyle(theme.hudMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text("\(percent)%")
+                    .foregroundStyle(accent)
+                Text("LEFT")
+                    .foregroundStyle(accent)
+                Spacer()
+                Text("\(100 - percent)% USED")
+                    .foregroundStyle(theme.hudInk)
+                Text(subtitle)
+                    .foregroundStyle(theme.hudMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .font(.system(size: 11, weight: theme.labelWeight, design: theme.fontDesign))
+
+            GeometryReader { proxy in
+                let width = proxy.size.width * CGFloat(max(0, min(100, percent))) / 100
+
+                ZStack(alignment: .leading) {
+                    progressShape
+                        .fill(theme.track)
+                    progressShape
+                        .fill(accent)
+                        .frame(width: width)
+                    if theme == .pixel {
+                        PixelTicks()
+                    } else if theme == .bauhaus {
+                        BauhausDividers()
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: theme.progressCorner, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: theme.progressCorner, style: .continuous)
+                        .stroke(theme.edge, lineWidth: theme.cardBorderWidth)
+                )
+            }
+            .frame(height: theme.progressHeight)
+        }
+    }
+
+    private var progressShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: theme.progressCorner, style: .continuous)
+    }
+}
+
+private struct NotchTabSwitcherFooter: View {
+    let selectedTab: NotchOverlayTab
+    let theme: NotchTheme
+    let onSelectTab: (NotchOverlayTab) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            ForEach(AgentUsageProvider.allCases, id: \.self) { provider in
-                ProviderFooterButton(
-                    provider: provider,
-                    isSelected: provider == selectedProvider,
+            ForEach(NotchOverlayTab.allCases, id: \.self) { tab in
+                NotchTabFooterButton(
+                    tab: tab,
+                    isSelected: tab == selectedTab,
                     theme: theme
                 ) {
-                    onSelectProvider(provider)
+                    onSelectTab(tab)
                 }
             }
         }
     }
 }
 
-private struct ProviderFooterButton: View {
-    let provider: AgentUsageProvider
+private struct NotchTabFooterButton: View {
+    let tab: NotchOverlayTab
     let isSelected: Bool
     let theme: NotchTheme
     let action: () -> Void
@@ -1656,10 +1938,10 @@ private struct ProviderFooterButton: View {
                     .fill(isSelected ? theme.actionAccent : Color.clear)
                     .frame(width: 4, height: 4)
 
-                ProviderLogoMark(provider: provider, tint: tint)
+                tabMark
                     .frame(width: 11, height: 11)
 
-                Text(provider.compactName)
+                Text(tab.compactName)
                     .font(.system(size: 9, weight: theme.labelWeight, design: theme.fontDesign))
                     .foregroundStyle(tint)
                     .lineLimit(1)
@@ -1672,11 +1954,46 @@ private struct ProviderFooterButton: View {
             .opacity(isSelected ? 1 : 0.48)
         }
         .buttonStyle(.plain)
-        .help("Use \(provider.displayName)")
+        .help("Show \(tab.displayName)")
     }
 
     private var tint: Color {
         isSelected ? theme.actionAccent : theme.hudMuted
+    }
+
+    @ViewBuilder
+    private var tabMark: some View {
+        if let provider = tab.provider {
+            ProviderLogoMark(provider: provider, tint: tint)
+        } else {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(tint)
+        }
+    }
+}
+
+private struct AccessoryBatteryFooterStatus: View {
+    let deviceCount: Int
+    let theme: NotchTheme
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "battery.100")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(theme.actionAccent)
+
+            Text(deviceCount == 1 ? "1 DEVICE" : "\(deviceCount) DEVICES")
+                .font(.system(size: 9, weight: theme.labelWeight, design: theme.fontDesign))
+                .foregroundStyle(theme.actionAccent)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(theme.hudMuted.opacity(0.12))
+        .clipShape(Capsule(style: .continuous))
+        .contentShape(Capsule(style: .continuous))
+        .help("Connected Bluetooth accessories")
     }
 }
 

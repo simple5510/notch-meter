@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let viewModel = UsageViewModel()
+    private let accessoryBatteryViewModel = AccessoryBatteryViewModel()
     private let oauthCodeBroker = OAuthCodeBroker()
     private lazy var signInController = CodexOAuthSignInController { [oauthCodeBroker] provider in
         try await oauthCodeBroker.requestCode(provider: provider)
@@ -17,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         configureOverlay()
+        accessoryBatteryViewModel.start()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -27,16 +29,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refresh() {
         viewModel.refresh()
+        accessoryBatteryViewModel.refresh()
     }
 
     private func manualRefresh() {
         viewModel.refresh(showToast: true)
+        accessoryBatteryViewModel.refresh()
     }
 
     private func configureOverlay() {
         overlay.show(
             rootView: NotchOverlayView(
                 viewModel: viewModel,
+                accessoryBatteryViewModel: accessoryBatteryViewModel,
                 oauthCodeBroker: oauthCodeBroker,
                 metrics: overlay.metrics,
                 onRefresh: { [weak self] in self?.manualRefresh() },
@@ -158,7 +163,7 @@ struct NotchOverlayMetrics {
 
     static func current(screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) -> NotchOverlayMetrics {
         guard let screen else {
-            return NotchOverlayMetrics(totalWidth: 448, notchWidth: 188, menuBarHeight: 32, expandedHeight: 462)
+            return NotchOverlayMetrics(totalWidth: 448, notchWidth: 188, menuBarHeight: 32, expandedHeight: 592)
         }
 
         if #available(macOS 12.0, *),
@@ -171,11 +176,11 @@ struct NotchOverlayMetrics {
                 totalWidth: notchWidth + earWidth * 2,
                 notchWidth: notchWidth,
                 menuBarHeight: menuBarHeight,
-                expandedHeight: menuBarHeight + 430
+                expandedHeight: menuBarHeight + 560
             )
         }
 
-        return NotchOverlayMetrics(totalWidth: 448, notchWidth: 188, menuBarHeight: 32, expandedHeight: 462)
+        return NotchOverlayMetrics(totalWidth: 448, notchWidth: 188, menuBarHeight: 32, expandedHeight: 592)
     }
 }
 

@@ -88,22 +88,6 @@ enum AccessoryBatteryClassifier {
         return String(device.name.prefix(6)).uppercased()
     }
 
-    static func cardLabel(for device: AccessoryBatteryDevice) -> String {
-        let lower = device.name.lowercased()
-        if lower.contains("akko") || lower.contains("keyboard") || lower.contains("键盘") {
-            return "KEYBOARD"
-        }
-        if lower.contains("wh-1000") || lower.contains("airpods") || lower.contains("headphone") || lower.contains("耳机") {
-            return "HEADPHONES"
-        }
-        if lower.contains("trackpad") || lower.contains("触控板") || lower.contains("妙控板") {
-            return "TRACKPAD"
-        }
-        if lower.contains("mouse") || lower.contains("鼠标") {
-            return "MOUSE"
-        }
-        return compactName(for: device)
-    }
 }
 
 @MainActor
@@ -113,7 +97,7 @@ final class AccessoryBatteryViewModel: ObservableObject {
 
     private let reader = AccessoryBatteryReader()
     private let bleReader = AccessoryBLEBatteryReader()
-    private var notifiedLowDeviceIDs = Set<String>()
+    private var notifiedBatteryLevelByDeviceID: [String: Int] = [:]
     private var systemDevices: [AccessoryBatteryDevice] = []
     private var bleDevices: [AccessoryBatteryDevice] = []
 
@@ -138,11 +122,8 @@ final class AccessoryBatteryViewModel: ObservableObject {
 
     func refresh() {
         bleReader.refresh()
-        Task {
-            let nextDevices = reader.readDevices()
-            systemDevices = nextDevices
-            publishDevices()
-        }
+        systemDevices = reader.readDevices()
+        publishDevices()
     }
 
     private func publishDevices() {
@@ -165,14 +146,20 @@ final class AccessoryBatteryViewModel: ObservableObject {
             return
         }
 
-        for device in devices where device.isLow {
-            guard !notifiedLowDeviceIDs.contains(device.id) else {
+        for device in devices {
+            guard let level = notificationLevel(for: device) else {
+                notifiedBatteryLevelByDeviceID.removeValue(forKey: device.id)
                 continue
             }
-            notifiedLowDeviceIDs.insert(device.id)
+            guard (notifiedBatteryLevelByDeviceID[device.id] ?? Int.max) > level else {
+                continue
+            }
+            notifiedBatteryLevelByDeviceID[device.id] = level
 
             let content = UNMutableNotificationContent()
-            content.title = "\(AccessoryBatteryClassifier.compactName(for: device)) needs charging"
+            content.title = level == 5
+                ? "\(AccessoryBatteryClassifier.compactName(for: device)) battery critical"
+                : "\(AccessoryBatteryClassifier.compactName(for: device)) needs charging"
             content.body = "\(device.name) is at \(device.percent)%."
             content.sound = .default
 
@@ -184,8 +171,18 @@ final class AccessoryBatteryViewModel: ObservableObject {
             UNUserNotificationCenter.current().add(request)
         }
 
-        let healthyIDs = devices.filter { !$0.isLow }.map(\.id)
-        notifiedLowDeviceIDs.subtract(healthyIDs)
+        let lowIDs = Set(devices.filter { notificationLevel(for: $0) != nil }.map(\.id))
+        notifiedBatteryLevelByDeviceID = notifiedBatteryLevelByDeviceID.filter { lowIDs.contains($0.key) }
+    }
+
+    private func notificationLevel(for device: AccessoryBatteryDevice) -> Int? {
+        if device.percent < 5 {
+            return 5
+        }
+        if device.percent <= 20 {
+            return 20
+        }
+        return nil
     }
 
     private var canPostNotifications: Bool {
@@ -194,6 +191,8 @@ final class AccessoryBatteryViewModel: ObservableObject {
 }
 
 final class AccessoryBatteryReader: @unchecked Sendable {
+    private var cachedPercentByID: [String: Int] = [:]
+
     @MainActor
     func readDevices() -> [AccessoryBatteryDevice] {
         let nameByAddress = readBluetoothDeviceNamesByAddress()
@@ -202,9 +201,10 @@ final class AccessoryBatteryReader: @unchecked Sendable {
         for device in readIOBluetoothDevices(connectedAddressStrings: connectedAddressStrings)
             + readIORegistryDevices(nameByAddress: nameByAddress)
             + readSystemProfilerDevices() {
-            guard device.percent >= 0, device.percent <= 100 else {
+            guard device.percent > 0, device.percent <= 100 else {
                 continue
             }
+            cachedPercentByID[device.id] = device.percent
             byID[device.id] = device
         }
         return Array(byID.values)
@@ -226,16 +226,21 @@ final class AccessoryBatteryReader: @unchecked Sendable {
         }
 
         return devicesByAddress.values.compactMap { device in
-            guard device.isConnected() else {
-                return nil
-            }
-            let percent = readBatteryPercent(from: device)
-            guard percent > 0, percent <= 100 else {
-                return nil
-            }
+            let rawPercent = readBatteryPercent(from: device)
             let address = normalizeBluetoothAddress(device.addressString ?? device.name ?? "unknown")
             let name = device.name ?? address
-            return AccessoryBatteryDevice(id: "bt-\(address)", name: name, percent: percent, source: "IOBluetooth")
+            let id = "bt-\(address)"
+            guard device.isConnected() || rawPercent > 0 else {
+                return nil
+            }
+            if rawPercent > 0, rawPercent <= 100 {
+                cachedPercentByID[id] = rawPercent
+                return AccessoryBatteryDevice(id: id, name: name, percent: rawPercent, source: "IOBluetooth")
+            }
+            if let cached = cachedPercentByID[id], cached > 0, cached <= 100 {
+                return AccessoryBatteryDevice(id: id, name: name, percent: cached, source: "IOBluetooth")
+            }
+            return nil
         }
     }
 
@@ -250,9 +255,9 @@ final class AccessoryBatteryReader: @unchecked Sendable {
 
     private func readBatteryPercent(from device: IOBluetoothDevice) -> Int {
         let selectorNames = [
-            "batteryPercentSingle",
             "headsetBatteryPercent",
             "batteryPercentCombined",
+            "batteryPercentSingle",
             "batteryPercentLeft",
             "batteryPercentRight",
             "batteryPercentCase"

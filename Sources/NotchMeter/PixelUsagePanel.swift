@@ -908,6 +908,49 @@ private enum NotchOverlayTab: CaseIterable, Equatable {
     case bluetooth
     case claude
 
+    static let tabOrderDefaultsKey = "notchMeter.tabOrder"
+    static let defaultOrder: [NotchOverlayTab] = [.codex, .bluetooth, .claude]
+
+    static var orderedCases: [NotchOverlayTab] {
+        guard let stored = UserDefaults.standard.string(forKey: tabOrderDefaultsKey) else {
+            return defaultOrder
+        }
+
+        var requested: [NotchOverlayTab] = []
+        for tab in stored.split(separator: ",").compactMap({ NotchOverlayTab(rawName: String($0)) }) {
+            guard !requested.contains(tab) else {
+                continue
+            }
+            requested.append(tab)
+        }
+        let missing = defaultOrder.filter { !requested.contains($0) }
+        return requested + missing
+    }
+
+    static var configurableOrders: [[NotchOverlayTab]] {
+        [
+            [.codex, .bluetooth, .claude],
+            [.codex, .claude, .bluetooth],
+            [.bluetooth, .codex, .claude],
+            [.bluetooth, .claude, .codex],
+            [.claude, .codex, .bluetooth],
+            [.claude, .bluetooth, .codex]
+        ]
+    }
+
+    init?(rawName: String) {
+        switch rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "codex", "cx":
+            self = .codex
+        case "bluetooth", "bt", "battery", "bat":
+            self = .bluetooth
+        case "claude", "cc":
+            self = .claude
+        default:
+            return nil
+        }
+    }
+
     var provider: AgentUsageProvider? {
         switch self {
         case .codex:
@@ -926,7 +969,18 @@ private enum NotchOverlayTab: CaseIterable, Equatable {
         case .claude:
             return AgentUsageProvider.claude.compactName
         case .bluetooth:
-            return "BAT"
+            return "BT"
+        }
+    }
+
+    var storageName: String {
+        switch self {
+        case .codex:
+            return "codex"
+        case .bluetooth:
+            return "bluetooth"
+        case .claude:
+            return "claude"
         }
     }
 
@@ -1018,6 +1072,8 @@ struct NotchOverlayView: View {
     @State private var hoveringSync = false
     @State private var resetHoverHelp: String?
     @State private var selectedTab: NotchOverlayTab = .codex
+    @State private var collapseHoverWorkItem: DispatchWorkItem?
+    @State private var tabOrderRevision = 0
 
     private var expansionAnimation: Animation {
         .easeInOut(duration: expanded ? 0.24 : 0.18)
@@ -1202,18 +1258,14 @@ struct NotchOverlayView: View {
         .animation(expansionAnimation, value: selectedTab)
         .background(Color.clear)
         .onHover { inside in
-            guard !inside else {
+            if inside {
+                cancelHoverCollapse()
                 return
             }
             guard activeModal == nil, oauthCodeBroker.request == nil else {
                 return
             }
-            withAnimation(.easeInOut(duration: 0.18)) {
-                hover = false
-                hoveringSync = false
-                resetHoverHelp = nil
-                expanded = false
-            }
+            scheduleHoverCollapse()
         }
         .onAppear {
             selectedTab = NotchOverlayTab(provider: viewModel.selectedProvider)
@@ -1241,6 +1293,14 @@ struct NotchOverlayView: View {
             }
             Button("Clear Proxy") {
                 viewModel.clearProxy()
+            }
+            Divider()
+            Menu("Tab Order") {
+                ForEach(NotchOverlayTab.configurableOrders, id: \.self) { order in
+                    Button(tabOrderTitle(order)) {
+                        setTabOrder(order)
+                    }
+                }
             }
             Divider()
             Button("Quit NotchMeter", action: onQuit)
@@ -1408,10 +1468,12 @@ struct NotchOverlayView: View {
 
                 HStack(alignment: .center) {
                     NotchTabSwitcherFooter(
+                        tabs: NotchOverlayTab.orderedCases,
                         selectedTab: selectedTab,
                         theme: theme,
                         onSelectTab: selectTab
                     )
+                    .id(tabOrderRevision)
                     Spacer()
                     footerStatusControl
                 }
@@ -1481,6 +1543,7 @@ struct NotchOverlayView: View {
     }
 
     private func selectTab(_ tab: NotchOverlayTab) {
+        cancelHoverCollapse()
         withAnimation(.easeInOut(duration: 0.18)) {
             selectedTab = tab
         }
@@ -1490,6 +1553,7 @@ struct NotchOverlayView: View {
     }
 
     private func toggleExpanded() {
+        cancelHoverCollapse()
         withAnimation(.easeInOut(duration: expanded ? 0.18 : 0.24)) {
             expanded.toggle()
             viewModel.bump()
@@ -1497,9 +1561,44 @@ struct NotchOverlayView: View {
     }
 
     private func cycleTheme() {
+        cancelHoverCollapse()
         withAnimation(.easeInOut(duration: 0.18)) {
             theme = theme.next
         }
+    }
+
+    private func setTabOrder(_ order: [NotchOverlayTab]) {
+        let value = order.map(\.storageName).joined(separator: ",")
+        UserDefaults.standard.set(value, forKey: NotchOverlayTab.tabOrderDefaultsKey)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            tabOrderRevision += 1
+        }
+    }
+
+    private func tabOrderTitle(_ order: [NotchOverlayTab]) -> String {
+        order.map(\.compactName).joined(separator: " · ")
+    }
+
+    private func scheduleHoverCollapse() {
+        collapseHoverWorkItem?.cancel()
+        let workItem = DispatchWorkItem {
+            guard activeModal == nil, oauthCodeBroker.request == nil else {
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                hover = false
+                hoveringSync = false
+                resetHoverHelp = nil
+                expanded = false
+            }
+        }
+        collapseHoverWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: workItem)
+    }
+
+    private func cancelHoverCollapse() {
+        collapseHoverWorkItem?.cancel()
+        collapseHoverWorkItem = nil
     }
 
     private func showSignOutModal(provider: AgentUsageProvider) {
@@ -1764,7 +1863,7 @@ private struct CompactBatteryLabel: View {
                 .frame(width: CompactNotchStyle.providerLogoSize, height: CompactNotchStyle.providerLogoSize)
 
             if showName {
-                Text(AccessoryBatteryClassifier.compactName(for: device))
+                Text(device.name)
                     .foregroundStyle(theme.hudMuted)
             }
 
@@ -1832,16 +1931,16 @@ private struct AccessoryBatteryProgressList: View {
         VStack(alignment: .leading, spacing: 7) {
             if devices.isEmpty {
                 batteryRow(
-                    title: "ACCESSORIES",
-                    subtitle: "WAIT",
+                    title: "NO ACCESSORIES",
+                    status: "WAIT",
                     percent: 0,
                     accent: theme.hudMuted
                 )
             } else {
                 ForEach(visibleDevices) { device in
                     batteryRow(
-                        title: AccessoryBatteryClassifier.cardLabel(for: device),
-                        subtitle: AccessoryBatteryClassifier.compactName(for: device),
+                        title: device.name,
+                        status: device.state.label,
                         percent: device.percent,
                         accent: theme.batteryTint(for: device.state)
                     )
@@ -1854,21 +1953,21 @@ private struct AccessoryBatteryProgressList: View {
         Array(devices.prefix(4))
     }
 
-    private func batteryRow(title: String, subtitle: String, percent: Int, accent: Color) -> some View {
+    private func batteryRow(title: String, status: String, percent: Int, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(title)
                     .foregroundStyle(theme.hudMuted)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(percent)%")
                     .foregroundStyle(accent)
                 Text("LEFT")
                     .foregroundStyle(accent)
-                Spacer()
                 Text("\(100 - percent)% USED")
                     .foregroundStyle(theme.hudInk)
-                Text(subtitle)
+                Text(status)
                     .foregroundStyle(theme.hudMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -1906,13 +2005,14 @@ private struct AccessoryBatteryProgressList: View {
 }
 
 private struct NotchTabSwitcherFooter: View {
+    let tabs: [NotchOverlayTab]
     let selectedTab: NotchOverlayTab
     let theme: NotchTheme
     let onSelectTab: (NotchOverlayTab) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            ForEach(NotchOverlayTab.allCases, id: \.self) { tab in
+            ForEach(tabs, id: \.self) { tab in
                 NotchTabFooterButton(
                     tab: tab,
                     isSelected: tab == selectedTab,
@@ -1945,6 +2045,7 @@ private struct NotchTabFooterButton: View {
                     .font(.system(size: 9, weight: theme.labelWeight, design: theme.fontDesign))
                     .foregroundStyle(tint)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 5)
@@ -1966,9 +2067,31 @@ private struct NotchTabFooterButton: View {
         if let provider = tab.provider {
             ProviderLogoMark(provider: provider, tint: tint)
         } else {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(tint)
+            BluetoothTabGlyph(tint: tint)
+        }
+    }
+}
+
+private struct BluetoothTabGlyph: View {
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let height = proxy.size.height
+            let midX = width * 0.46
+
+            Path { path in
+                path.move(to: CGPoint(x: midX, y: height * 0.08))
+                path.addLine(to: CGPoint(x: midX, y: height * 0.92))
+                path.move(to: CGPoint(x: midX, y: height * 0.08))
+                path.addLine(to: CGPoint(x: width * 0.78, y: height * 0.32))
+                path.addLine(to: CGPoint(x: width * 0.22, y: height * 0.68))
+                path.move(to: CGPoint(x: midX, y: height * 0.92))
+                path.addLine(to: CGPoint(x: width * 0.78, y: height * 0.68))
+                path.addLine(to: CGPoint(x: width * 0.22, y: height * 0.32))
+            }
+            .stroke(tint, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
         }
     }
 }

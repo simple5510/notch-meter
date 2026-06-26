@@ -191,8 +191,6 @@ final class AccessoryBatteryViewModel: ObservableObject {
 }
 
 final class AccessoryBatteryReader: @unchecked Sendable {
-    private var cachedPercentByID: [String: Int] = [:]
-
     @MainActor
     func readDevices() -> [AccessoryBatteryDevice] {
         let nameByAddress = readBluetoothDeviceNamesByAddress()
@@ -204,7 +202,6 @@ final class AccessoryBatteryReader: @unchecked Sendable {
             guard device.percent > 0, device.percent <= 100 else {
                 continue
             }
-            cachedPercentByID[device.id] = device.percent
             byID[device.id] = device
         }
         return Array(byID.values)
@@ -234,11 +231,7 @@ final class AccessoryBatteryReader: @unchecked Sendable {
                 return nil
             }
             if rawPercent > 0, rawPercent <= 100 {
-                cachedPercentByID[id] = rawPercent
                 return AccessoryBatteryDevice(id: id, name: name, percent: rawPercent, source: "IOBluetooth")
-            }
-            if let cached = cachedPercentByID[id], cached > 0, cached <= 100 {
-                return AccessoryBatteryDevice(id: id, name: name, percent: cached, source: "IOBluetooth")
             }
             return nil
         }
